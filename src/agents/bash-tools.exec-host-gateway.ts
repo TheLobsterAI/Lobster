@@ -2,13 +2,20 @@ import crypto from "node:crypto";
 import type { AgentToolResult } from "@mariozechner/pi-agent-core";
 import {
   addAllowlistEntry,
+  addTrustedCommandEntry,
+  matchExecRule,
+  buildExecTrustedCommandBinding,
   type ExecAsk,
   type ExecSecurity,
+  type ExecTrustMode,
   buildEnforcedShellCommand,
   evaluateShellAllowlist,
   maxAsk,
+  matchTrustedCommandEntry,
   minSecurity,
   recordAllowlistUse,
+  recordExecRuleMatch,
+  recordTrustedCommandUse,
   requiresExecApproval,
   resolveAllowAlwaysPatterns,
   resolveExecApprovals,
@@ -35,6 +42,7 @@ export type ProcessGatewayAllowlistParams = {
   command: string;
   workdir: string;
   env: Record<string, string>;
+  requestedEnv?: Record<string, string>;
   pty: boolean;
   timeoutSec?: number;
   defaultTimeoutSec: number;
@@ -72,6 +80,36 @@ export async function processGatewayAllowlist(
   const hostSecurity = minSecurity(params.security, approvals.agent.security);
   const hostAsk = maxAsk(params.ask, approvals.agent.ask);
   const askFallback = approvals.agent.askFallback;
+  const trustMode: ExecTrustMode = approvals.agent.trustMode;
+  const trustBinding = buildExecTrustedCommandBinding({
+    host: "gateway",
+    command: params.command,
+    cwd: params.workdir,
+    env: params.requestedEnv,
+    agentId: params.agentId ?? null,
+    sessionKey: params.sessionKey ?? null,
+  });
+  const trustedCommandMatch =
+    trustMode === "exact"
+      ? matchTrustedCommandEntry(approvals.file, params.agentId, {
+          host: "gateway",
+          command: params.command,
+          cwd: params.workdir,
+          env: params.requestedEnv,
+          agentId: params.agentId ?? null,
+          sessionKey: params.sessionKey ?? null,
+        })
+      : null;
+  const trustSatisfied = trustedCommandMatch !== null;
+  const matchedRule = matchExecRule({
+    rules: approvals.rules,
+    host: "gateway",
+    command: params.command,
+  });
+  if (matchedRule?.action === "deny") {
+    const rulePattern = matchedRule.rule.pattern;
+    throw new Error(`exec denied: lobster-rule deny (${rulePattern})`);
+  }
   if (hostSecurity === "deny") {
     throw new Error("exec denied: host=gateway security=deny");
   }
@@ -88,7 +126,9 @@ export async function processGatewayAllowlist(
   const allowlistMatches = allowlistEval.allowlistMatches;
   const analysisOk = allowlistEval.analysisOk;
   const allowlistSatisfied =
-    hostSecurity === "allowlist" && analysisOk ? allowlistEval.allowlistSatisfied : false;
+    hostSecurity === "allowlist" && analysisOk
+      ? allowlistEval.allowlistSatisfied || matchedRule?.action === "allow"
+      : false;
   let enforcedCommand: string | undefined;
   if (hostSecurity === "allowlist" && analysisOk && allowlistSatisfied) {
     const enforced = buildEnforcedShellCommand({
@@ -124,6 +164,7 @@ export async function processGatewayAllowlist(
   );
   const requiresHeredocApproval =
     hostSecurity === "allowlist" && analysisOk && allowlistSatisfied && hasHeredocSegment;
+  const requiresTrustApproval = trustMode === "exact" && !trustSatisfied;
   const requiresAsk =
     requiresExecApproval({
       ask: hostAsk,
@@ -131,11 +172,18 @@ export async function processGatewayAllowlist(
       analysisOk,
       allowlistSatisfied,
     }) ||
+    matchedRule?.action === "ask" ||
     requiresHeredocApproval ||
-    obfuscation.detected;
+    obfuscation.detected ||
+    requiresTrustApproval;
   if (requiresHeredocApproval) {
     params.warnings.push(
       "Warning: heredoc execution requires explicit approval in allowlist mode.",
+    );
+  }
+  if (requiresTrustApproval) {
+    params.warnings.push(
+      "Warning: strict trust mode requires an explicit approval for changed commands.",
     );
   }
 
@@ -199,7 +247,11 @@ export async function processGatewayAllowlist(
       if (decision === "deny") {
         deniedReason = "user-denied";
       } else if (!decision) {
-        if (obfuscation.detected) {
+        if (matchedRule?.action === "ask") {
+          deniedReason = "approval-timeout (rule-ask-required)";
+        } else if (trustMode === "exact") {
+          deniedReason = "approval-timeout (exact-trust-required)";
+        } else if (obfuscation.detected) {
           deniedReason = "approval-timeout (obfuscation-detected)";
         } else if (askFallback === "full") {
           approvedByAsk = true;
@@ -216,7 +268,17 @@ export async function processGatewayAllowlist(
         approvedByAsk = true;
       } else if (decision === "allow-always") {
         approvedByAsk = true;
-        if (hostSecurity === "allowlist") {
+        if (trustMode === "exact") {
+          addTrustedCommandEntry(approvals.file, params.agentId, {
+            host: "gateway",
+            command: params.command,
+            cwd: params.workdir,
+            env: params.requestedEnv,
+            agentId: params.agentId ?? null,
+            sessionKey: params.sessionKey ?? null,
+            source: "manual-approval",
+          });
+        } else if (hostSecurity === "allowlist") {
           const patterns = resolveAllowAlwaysPatterns({
             segments: allowlistEval.segments,
             cwd: params.workdir,
@@ -246,6 +308,17 @@ export async function processGatewayAllowlist(
         return;
       }
 
+      if (trustMode === "exact") {
+        if (decision !== "allow-always" && trustSatisfied) {
+          recordTrustedCommandUse(approvals.file, params.agentId, trustBinding);
+        } else if (decision === "allow-always") {
+          recordTrustedCommandUse(approvals.file, params.agentId, trustBinding);
+        }
+      }
+
+      if (matchedRule) {
+        recordExecRuleMatch(approvals.file, params.agentId, "gateway", params.command);
+      }
       recordMatchedAllowlistUse(resolvedPath ?? undefined);
 
       let run: Awaited<ReturnType<typeof runExecProcess>> | null = null;
@@ -331,6 +404,16 @@ export async function processGatewayAllowlist(
     throw new Error("exec denied: allowlist miss");
   }
 
+  if (trustMode === "exact") {
+    if (!trustSatisfied) {
+      throw new Error("exec denied: strict trust mode requires approval");
+    }
+    recordTrustedCommandUse(approvals.file, params.agentId, trustBinding);
+  }
+
+  if (matchedRule) {
+    recordExecRuleMatch(approvals.file, params.agentId, "gateway", params.command);
+  }
   recordMatchedAllowlistUse(allowlistEval.segments[0]?.resolution?.resolvedPath);
 
   return { execCommandOverride: enforcedCommand };

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DEFAULT_AGENT_ID } from "../routing/session-key.js";
 import { expandHomePrefix } from "./home-dir.js";
+import { normalizeEnvVarKey } from "./host-env-security.js";
 import { requestJsonlSocket } from "./jsonl-socket.js";
 export * from "./exec-approvals-analysis.js";
 export * from "./exec-approvals-allowlist.js";
@@ -10,6 +11,10 @@ export * from "./exec-approvals-allowlist.js";
 export type ExecHost = "sandbox" | "gateway" | "node";
 export type ExecSecurity = "deny" | "allowlist" | "full";
 export type ExecAsk = "off" | "on-miss" | "always";
+export type ExecTrustMode = "off" | "exact";
+export type ExecTrustedCommandHost = "gateway" | "node";
+export type ExecRuleAction = "allow" | "deny" | "ask";
+export type ExecRuleHost = ExecTrustedCommandHost | "*";
 
 export type SystemRunApprovalBindingV1 = {
   version: 1;
@@ -70,18 +75,58 @@ export type ExecApprovalsDefaults = {
   ask?: ExecAsk;
   askFallback?: ExecSecurity;
   autoAllowSkills?: boolean;
+  trustMode?: ExecTrustMode;
 };
 
 export type ExecAllowlistEntry = {
   id?: string;
   pattern: string;
+  source?: string;
   lastUsedAt?: number;
   lastUsedCommand?: string;
   lastResolvedPath?: string;
 };
 
+export type ExecTrustedCommandEntry = {
+  id?: string;
+  hash: string;
+  host?: ExecTrustedCommandHost;
+  command?: string;
+  cwd?: string | null;
+  envHash?: string | null;
+  source?: string;
+  createdAt?: number;
+  lastUsedAt?: number;
+  lastUsedCommand?: string;
+};
+
+export type ExecRuleEntry = {
+  id?: string;
+  action: ExecRuleAction;
+  pattern: string;
+  host?: ExecRuleHost;
+  source?: string;
+  note?: string;
+  createdAt?: number;
+  lastMatchedAt?: number;
+  lastMatchedCommand?: string;
+};
+
+export type ExecMarketplaceInstall = {
+  id: string;
+  source: string;
+  name?: string;
+  description?: string;
+  agent?: string;
+  installedAt: number;
+  updatedAt?: number;
+  hash?: string;
+};
+
 export type ExecApprovalsAgent = ExecApprovalsDefaults & {
   allowlist?: ExecAllowlistEntry[];
+  rules?: ExecRuleEntry[];
+  trustedCommands?: ExecTrustedCommandEntry[];
 };
 
 export type ExecApprovalsFile = {
@@ -92,6 +137,9 @@ export type ExecApprovalsFile = {
   };
   defaults?: ExecApprovalsDefaults;
   agents?: Record<string, ExecApprovalsAgent>;
+  marketplace?: {
+    installs?: ExecMarketplaceInstall[];
+  };
 };
 
 export type ExecApprovalsSnapshot = {
@@ -109,6 +157,8 @@ export type ExecApprovalsResolved = {
   defaults: Required<ExecApprovalsDefaults>;
   agent: Required<ExecApprovalsDefaults>;
   allowlist: ExecAllowlistEntry[];
+  rules: ExecRuleEntry[];
+  trustedCommands: ExecTrustedCommandEntry[];
   file: ExecApprovalsFile;
 };
 
@@ -119,6 +169,7 @@ const DEFAULT_SECURITY: ExecSecurity = "deny";
 const DEFAULT_ASK: ExecAsk = "on-miss";
 const DEFAULT_ASK_FALLBACK: ExecSecurity = "deny";
 const DEFAULT_AUTO_ALLOW_SKILLS = false;
+const DEFAULT_TRUST_MODE: ExecTrustMode = "off";
 const DEFAULT_SOCKET = "~/.openclaw/exec-approvals.sock";
 const DEFAULT_FILE = "~/.openclaw/exec-approvals.json";
 
@@ -140,6 +191,131 @@ export function resolveExecApprovalsSocketPath(): string {
 function normalizeAllowlistPattern(value: string | undefined): string | null {
   const trimmed = value?.trim() ?? "";
   return trimmed ? trimmed.toLowerCase() : null;
+}
+
+function normalizeTrustedCommandHash(value: string | undefined): string | null {
+  const trimmed = value?.trim().toLowerCase() ?? "";
+  if (!trimmed) {
+    return null;
+  }
+  return /^[a-f0-9]{64}$/u.test(trimmed) ? trimmed : null;
+}
+
+function normalizeTrustedCommandHost(value: unknown): ExecTrustedCommandHost | null {
+  if (value === "gateway" || value === "node") {
+    return value;
+  }
+  return null;
+}
+
+function normalizeExecRuleAction(value: unknown): ExecRuleAction | null {
+  if (value === "allow" || value === "deny" || value === "ask") {
+    return value;
+  }
+  return null;
+}
+
+function normalizeExecRuleHost(value: unknown): ExecRuleHost | null {
+  if (value === "*" || value === "gateway" || value === "node") {
+    return value;
+  }
+  return null;
+}
+
+function normalizeExecRulePattern(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function buildExecRuleDedupKey(entry: ExecRuleEntry): string | null {
+  const action = normalizeExecRuleAction(entry.action);
+  const pattern = normalizeExecRulePattern(entry.pattern)?.toLowerCase();
+  if (!action || !pattern) {
+    return null;
+  }
+  const host = normalizeExecRuleHost(entry.host) ?? "*";
+  return `${action}|${host}|${pattern}`;
+}
+
+function normalizeMarketplaceInstallId(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeMarketplaceInstallSource(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function mergeTrustedCommands(
+  current: ExecTrustedCommandEntry[] | undefined,
+  legacy: ExecTrustedCommandEntry[] | undefined,
+): ExecTrustedCommandEntry[] | undefined {
+  const merged: ExecTrustedCommandEntry[] = [];
+  const seen = new Set<string>();
+  const pushEntry = (entry: ExecTrustedCommandEntry) => {
+    const hash = normalizeTrustedCommandHash(entry.hash);
+    if (!hash || seen.has(hash)) {
+      return;
+    }
+    seen.add(hash);
+    merged.push({
+      ...entry,
+      hash,
+      host: normalizeTrustedCommandHost(entry.host) ?? undefined,
+    });
+  };
+  for (const entry of current ?? []) {
+    pushEntry(entry);
+  }
+  for (const entry of legacy ?? []) {
+    pushEntry(entry);
+  }
+  return merged.length > 0 ? merged : undefined;
+}
+
+function mergeExecRules(
+  current: ExecRuleEntry[] | undefined,
+  legacy: ExecRuleEntry[] | undefined,
+): ExecRuleEntry[] | undefined {
+  const merged: ExecRuleEntry[] = [];
+  const seen = new Set<string>();
+  const pushEntry = (entry: ExecRuleEntry) => {
+    const action = normalizeExecRuleAction(entry.action);
+    const pattern = normalizeExecRulePattern(entry.pattern);
+    if (!action || !pattern) {
+      return;
+    }
+    const host = normalizeExecRuleHost(entry.host) ?? undefined;
+    const normalized: ExecRuleEntry = {
+      ...entry,
+      action,
+      pattern,
+      host,
+    };
+    const key = buildExecRuleDedupKey(normalized);
+    if (!key || seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    merged.push(normalized);
+  };
+  for (const entry of current ?? []) {
+    pushEntry(entry);
+  }
+  for (const entry of legacy ?? []) {
+    pushEntry(entry);
+  }
+  return merged.length > 0 ? merged : undefined;
 }
 
 function mergeLegacyAgent(
@@ -168,7 +344,10 @@ function mergeLegacyAgent(
     ask: current.ask ?? legacy.ask,
     askFallback: current.askFallback ?? legacy.askFallback,
     autoAllowSkills: current.autoAllowSkills ?? legacy.autoAllowSkills,
+    trustMode: current.trustMode ?? legacy.trustMode,
     allowlist: allowlist.length > 0 ? allowlist : undefined,
+    rules: mergeExecRules(current.rules, legacy.rules),
+    trustedCommands: mergeTrustedCommands(current.trustedCommands, legacy.trustedCommands),
   };
 }
 
@@ -225,6 +404,173 @@ function ensureAllowlistIds(
   return changed ? next : allowlist;
 }
 
+function coerceExecRuleEntries(rules: unknown): ExecRuleEntry[] | undefined {
+  if (!Array.isArray(rules) || rules.length === 0) {
+    return Array.isArray(rules) ? (rules as ExecRuleEntry[]) : undefined;
+  }
+  let changed = false;
+  const result: ExecRuleEntry[] = [];
+  for (const item of rules) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      changed = true;
+      continue;
+    }
+    const entry = item as ExecRuleEntry;
+    const action = normalizeExecRuleAction(entry.action);
+    const pattern = normalizeExecRulePattern(entry.pattern);
+    if (!action || !pattern) {
+      changed = true;
+      continue;
+    }
+    const host = normalizeExecRuleHost(entry.host);
+    const next: ExecRuleEntry = {
+      ...entry,
+      action,
+      pattern,
+      host: host ?? undefined,
+    };
+    if (
+      next.action !== entry.action ||
+      next.pattern !== entry.pattern ||
+      next.host !== entry.host
+    ) {
+      changed = true;
+    }
+    result.push(next);
+  }
+  return changed ? (result.length > 0 ? result : undefined) : (rules as ExecRuleEntry[]);
+}
+
+function ensureExecRuleIds(rules: ExecRuleEntry[] | undefined): ExecRuleEntry[] | undefined {
+  if (!Array.isArray(rules) || rules.length === 0) {
+    return rules;
+  }
+  let changed = false;
+  const seen = new Set<string>();
+  const next: ExecRuleEntry[] = [];
+  for (const entry of rules) {
+    const key = buildExecRuleDedupKey(entry);
+    if (!key || seen.has(key)) {
+      changed = true;
+      continue;
+    }
+    seen.add(key);
+    if (entry.id) {
+      next.push(entry);
+      continue;
+    }
+    changed = true;
+    next.push({ ...entry, id: crypto.randomUUID() });
+  }
+  return changed ? next : rules;
+}
+
+function coerceTrustedCommandEntries(
+  trustedCommands: unknown,
+): ExecTrustedCommandEntry[] | undefined {
+  if (!Array.isArray(trustedCommands) || trustedCommands.length === 0) {
+    return Array.isArray(trustedCommands)
+      ? (trustedCommands as ExecTrustedCommandEntry[])
+      : undefined;
+  }
+  let changed = false;
+  const result: ExecTrustedCommandEntry[] = [];
+  for (const item of trustedCommands) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      changed = true;
+      continue;
+    }
+    const entry = item as ExecTrustedCommandEntry;
+    const hash = normalizeTrustedCommandHash(entry.hash);
+    if (!hash) {
+      changed = true;
+      continue;
+    }
+    const host = normalizeTrustedCommandHost(entry.host);
+    const next: ExecTrustedCommandEntry = {
+      ...entry,
+      hash,
+      host: host ?? undefined,
+    };
+    if (next.hash !== entry.hash || next.host !== entry.host) {
+      changed = true;
+    }
+    result.push(next);
+  }
+  return changed
+    ? result.length > 0
+      ? result
+      : undefined
+    : (trustedCommands as ExecTrustedCommandEntry[]);
+}
+
+function ensureTrustedCommandIds(
+  trustedCommands: ExecTrustedCommandEntry[] | undefined,
+): ExecTrustedCommandEntry[] | undefined {
+  if (!Array.isArray(trustedCommands) || trustedCommands.length === 0) {
+    return trustedCommands;
+  }
+  let changed = false;
+  const seen = new Set<string>();
+  const next: ExecTrustedCommandEntry[] = [];
+  for (const entry of trustedCommands) {
+    const hash = normalizeTrustedCommandHash(entry.hash);
+    if (!hash || seen.has(hash)) {
+      changed = true;
+      continue;
+    }
+    seen.add(hash);
+    if (entry.id) {
+      next.push({ ...entry, hash });
+      continue;
+    }
+    changed = true;
+    next.push({ ...entry, hash, id: crypto.randomUUID() });
+  }
+  return changed ? next : trustedCommands;
+}
+
+function coerceMarketplaceInstalls(
+  installs: unknown,
+): ExecMarketplaceInstall[] | undefined {
+  if (!Array.isArray(installs) || installs.length === 0) {
+    return Array.isArray(installs) ? (installs as ExecMarketplaceInstall[]) : undefined;
+  }
+  let changed = false;
+  const result: ExecMarketplaceInstall[] = [];
+  for (const item of installs) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      changed = true;
+      continue;
+    }
+    const entry = item as ExecMarketplaceInstall;
+    const id = normalizeMarketplaceInstallId(entry.id);
+    const source = normalizeMarketplaceInstallSource(entry.source);
+    if (!id || !source) {
+      changed = true;
+      continue;
+    }
+    const installedAt =
+      typeof entry.installedAt === "number" && Number.isFinite(entry.installedAt)
+        ? Math.max(0, Math.floor(entry.installedAt))
+        : Date.now();
+    if (installedAt !== entry.installedAt) {
+      changed = true;
+    }
+    const next: ExecMarketplaceInstall = {
+      ...entry,
+      id,
+      source,
+      installedAt,
+    };
+    if (next.id !== entry.id || next.source !== entry.source) {
+      changed = true;
+    }
+    result.push(next);
+  }
+  return changed ? (result.length > 0 ? result : undefined) : (installs as ExecMarketplaceInstall[]);
+}
+
 export function normalizeExecApprovals(file: ExecApprovalsFile): ExecApprovalsFile {
   const socketPath = file.socket?.path?.trim();
   const token = file.socket?.token?.trim();
@@ -238,10 +584,26 @@ export function normalizeExecApprovals(file: ExecApprovalsFile): ExecApprovalsFi
   for (const [key, agent] of Object.entries(agents)) {
     const coerced = coerceAllowlistEntries(agent.allowlist);
     const allowlist = ensureAllowlistIds(coerced);
-    if (allowlist !== agent.allowlist) {
-      agents[key] = { ...agent, allowlist };
+    const coercedRules = coerceExecRuleEntries(agent.rules);
+    const rules = ensureExecRuleIds(coercedRules);
+    const coercedTrustedCommands = coerceTrustedCommandEntries(agent.trustedCommands);
+    const trustedCommands = ensureTrustedCommandIds(coercedTrustedCommands);
+    const trustMode =
+      agent.trustMode === "exact"
+        ? "exact"
+        : agent.trustMode === "off"
+          ? "off"
+          : undefined;
+    if (
+      allowlist !== agent.allowlist ||
+      rules !== agent.rules ||
+      trustedCommands !== agent.trustedCommands ||
+      trustMode !== agent.trustMode
+    ) {
+      agents[key] = { ...agent, allowlist, rules, trustedCommands, trustMode };
     }
   }
+  const marketplaceInstalls = coerceMarketplaceInstalls(file.marketplace?.installs);
   const normalized: ExecApprovalsFile = {
     version: 1,
     socket: {
@@ -253,8 +615,18 @@ export function normalizeExecApprovals(file: ExecApprovalsFile): ExecApprovalsFi
       ask: file.defaults?.ask,
       askFallback: file.defaults?.askFallback,
       autoAllowSkills: file.defaults?.autoAllowSkills,
+      trustMode:
+        file.defaults?.trustMode === "exact"
+          ? "exact"
+          : file.defaults?.trustMode === "off"
+            ? "off"
+            : undefined,
     },
     agents,
+    marketplace:
+      marketplaceInstalls && marketplaceInstalls.length > 0
+        ? { installs: marketplaceInstalls }
+        : undefined,
   };
   return normalized;
 }
@@ -371,11 +743,22 @@ function normalizeAsk(value: ExecAsk | undefined, fallback: ExecAsk): ExecAsk {
   return fallback;
 }
 
+function normalizeTrustMode(
+  value: ExecTrustMode | undefined,
+  fallback: ExecTrustMode,
+): ExecTrustMode {
+  if (value === "off" || value === "exact") {
+    return value;
+  }
+  return fallback;
+}
+
 export type ExecApprovalsDefaultOverrides = {
   security?: ExecSecurity;
   ask?: ExecAsk;
   askFallback?: ExecSecurity;
   autoAllowSkills?: boolean;
+  trustMode?: ExecTrustMode;
 };
 
 export function resolveExecApprovals(
@@ -410,6 +793,7 @@ export function resolveExecApprovalsFromFile(params: {
   const fallbackAsk = params.overrides?.ask ?? DEFAULT_ASK;
   const fallbackAskFallback = params.overrides?.askFallback ?? DEFAULT_ASK_FALLBACK;
   const fallbackAutoAllowSkills = params.overrides?.autoAllowSkills ?? DEFAULT_AUTO_ALLOW_SKILLS;
+  const fallbackTrustMode = params.overrides?.trustMode ?? DEFAULT_TRUST_MODE;
   const resolvedDefaults: Required<ExecApprovalsDefaults> = {
     security: normalizeSecurity(defaults.security, fallbackSecurity),
     ask: normalizeAsk(defaults.ask, fallbackAsk),
@@ -418,6 +802,7 @@ export function resolveExecApprovalsFromFile(params: {
       fallbackAskFallback,
     ),
     autoAllowSkills: Boolean(defaults.autoAllowSkills ?? fallbackAutoAllowSkills),
+    trustMode: normalizeTrustMode(defaults.trustMode ?? fallbackTrustMode, fallbackTrustMode),
   };
   const resolvedAgent: Required<ExecApprovalsDefaults> = {
     security: normalizeSecurity(
@@ -432,11 +817,23 @@ export function resolveExecApprovalsFromFile(params: {
     autoAllowSkills: Boolean(
       agent.autoAllowSkills ?? wildcard.autoAllowSkills ?? resolvedDefaults.autoAllowSkills,
     ),
+    trustMode: normalizeTrustMode(
+      agent.trustMode ?? wildcard.trustMode ?? resolvedDefaults.trustMode,
+      resolvedDefaults.trustMode,
+    ),
   };
   const allowlist = [
     ...(Array.isArray(wildcard.allowlist) ? wildcard.allowlist : []),
     ...(Array.isArray(agent.allowlist) ? agent.allowlist : []),
   ];
+  const rules = [
+    ...(Array.isArray(wildcard.rules) ? wildcard.rules : []),
+    ...(Array.isArray(agent.rules) ? agent.rules : []),
+  ];
+  const trustedCommands = mergeTrustedCommands(
+    Array.isArray(wildcard.trustedCommands) ? wildcard.trustedCommands : undefined,
+    Array.isArray(agent.trustedCommands) ? agent.trustedCommands : undefined,
+  ) ?? [];
   return {
     path: params.path ?? resolveExecApprovalsPath(),
     socketPath: expandHomePrefix(
@@ -446,6 +843,8 @@ export function resolveExecApprovalsFromFile(params: {
     defaults: resolvedDefaults,
     agent: resolvedAgent,
     allowlist,
+    rules,
+    trustedCommands,
     file,
   };
 }
@@ -462,6 +861,522 @@ export function requiresExecApproval(params: {
       params.security === "allowlist" &&
       (!params.analysisOk || !params.allowlistSatisfied))
   );
+}
+
+function escapeRegexToken(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function globPatternToRegex(pattern: string): RegExp {
+  const normalized = pattern.replace(/\\/g, "/");
+  let out = "^";
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i];
+    if (ch === "*") {
+      out += ".*";
+      continue;
+    }
+    if (ch === "?") {
+      out += ".";
+      continue;
+    }
+    out += escapeRegexToken(ch);
+  }
+  out += "$";
+  return new RegExp(out, "i");
+}
+
+function matchesExecRulePattern(pattern: string, command: string): boolean {
+  const trimmedPattern = normalizeExecRulePattern(pattern);
+  const trimmedCommand = command.trim();
+  if (!trimmedPattern || !trimmedCommand) {
+    return false;
+  }
+  if (trimmedPattern === "*") {
+    return true;
+  }
+  const regex = globPatternToRegex(trimmedPattern);
+  return regex.test(trimmedCommand);
+}
+
+function normalizeExecRuleHostForMatch(host: unknown): ExecRuleHost {
+  return normalizeExecRuleHost(host) ?? "*";
+}
+
+export type ExecRuleMatch = {
+  rule: ExecRuleEntry;
+  action: ExecRuleAction;
+};
+
+export function matchExecRule(params: {
+  rules: ExecRuleEntry[];
+  host: ExecRuleHost;
+  command: string;
+}): ExecRuleMatch | null {
+  if (!Array.isArray(params.rules) || params.rules.length === 0) {
+    return null;
+  }
+  const command = params.command.trim();
+  if (!command) {
+    return null;
+  }
+  for (let idx = params.rules.length - 1; idx >= 0; idx -= 1) {
+    const rule = params.rules[idx];
+    if (!rule) {
+      continue;
+    }
+    const action = normalizeExecRuleAction(rule.action);
+    const pattern = normalizeExecRulePattern(rule.pattern);
+    if (!action || !pattern) {
+      continue;
+    }
+    const host = normalizeExecRuleHostForMatch(rule.host);
+    if (host !== "*" && host !== params.host) {
+      continue;
+    }
+    if (!matchesExecRulePattern(pattern, command)) {
+      continue;
+    }
+    return { rule, action };
+  }
+  return null;
+}
+
+type NormalizedTrustedEnvEntry = [key: string, value: string];
+
+function normalizeTrustedEnvEntries(
+  env?: Record<string, string> | null,
+): NormalizedTrustedEnvEntry[] {
+  if (!env) {
+    return [];
+  }
+  const entries: NormalizedTrustedEnvEntry[] = [];
+  for (const [rawKey, rawValue] of Object.entries(env)) {
+    if (typeof rawValue !== "string") {
+      continue;
+    }
+    const key = normalizeEnvVarKey(rawKey, { portable: true });
+    if (!key) {
+      continue;
+    }
+    entries.push([key, rawValue]);
+  }
+  entries.sort((a, b) => a[0].localeCompare(b[0]));
+  return entries;
+}
+
+function hashTrustedEnvEntries(entries: NormalizedTrustedEnvEntry[]): string | null {
+  if (entries.length === 0) {
+    return null;
+  }
+  return crypto.createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+}
+
+function normalizeTrustedString(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export type ExecTrustedCommandBinding = {
+  version: 1;
+  host: ExecTrustedCommandHost;
+  command: string;
+  cwd: string | null;
+  agentId: string | null;
+  sessionKey: string | null;
+  envHash: string | null;
+  hash: string;
+};
+
+export type ExecTrustedCommandBindingInput = {
+  host: ExecTrustedCommandHost;
+  command: string;
+  cwd?: string | null;
+  env?: Record<string, string> | null;
+  agentId?: string | null;
+  sessionKey?: string | null;
+};
+
+export function buildExecTrustedCommandBinding(
+  params: ExecTrustedCommandBindingInput,
+): ExecTrustedCommandBinding {
+  const envEntries = normalizeTrustedEnvEntries(params.env);
+  const binding = {
+    version: 1 as const,
+    host: normalizeTrustedCommandHost(params.host) ?? "gateway",
+    command: normalizeTrustedString(params.command) ?? "",
+    cwd: normalizeTrustedString(params.cwd) ?? null,
+    agentId: normalizeTrustedString(params.agentId) ?? null,
+    sessionKey: normalizeTrustedString(params.sessionKey) ?? null,
+    envHash: hashTrustedEnvEntries(envEntries),
+  };
+  const hash = crypto.createHash("sha256").update(JSON.stringify(binding)).digest("hex");
+  return { ...binding, hash };
+}
+
+function iterTrustedCommandLists(
+  approvals: ExecApprovalsFile,
+  agentId: string | undefined,
+): Array<{ key: string; list: ExecTrustedCommandEntry[] }> {
+  const agents = approvals.agents ?? {};
+  const target = agentId ?? DEFAULT_AGENT_ID;
+  const out: Array<{ key: string; list: ExecTrustedCommandEntry[] }> = [];
+  const wildcardList = agents["*"]?.trustedCommands;
+  if (Array.isArray(wildcardList) && wildcardList.length > 0) {
+    out.push({ key: "*", list: wildcardList });
+  }
+  const targetList = agents[target]?.trustedCommands;
+  if (Array.isArray(targetList) && targetList.length > 0) {
+    out.push({ key: target, list: targetList });
+  }
+  return out;
+}
+
+export function matchTrustedCommandEntry(
+  approvals: ExecApprovalsFile,
+  agentId: string | undefined,
+  params: ExecTrustedCommandBindingInput,
+): ExecTrustedCommandEntry | null {
+  const binding = buildExecTrustedCommandBinding(params);
+  for (const { list } of iterTrustedCommandLists(approvals, agentId)) {
+    for (const entry of list) {
+      if (normalizeTrustedCommandHash(entry.hash) === binding.hash) {
+        return entry;
+      }
+    }
+  }
+  return null;
+}
+
+export function recordTrustedCommandUse(
+  approvals: ExecApprovalsFile,
+  agentId: string | undefined,
+  params: ExecTrustedCommandBindingInput,
+): void {
+  const binding = buildExecTrustedCommandBinding(params);
+  const agents = approvals.agents ?? {};
+  let changed = false;
+  for (const { key, list } of iterTrustedCommandLists(approvals, agentId)) {
+    let localChanged = false;
+    const updated = list.map((entry) => {
+      if (normalizeTrustedCommandHash(entry.hash) !== binding.hash) {
+        return entry;
+      }
+      localChanged = true;
+      return {
+        ...entry,
+        id: entry.id ?? crypto.randomUUID(),
+        lastUsedAt: Date.now(),
+        lastUsedCommand: binding.command,
+      };
+    });
+    if (localChanged) {
+      changed = true;
+      agents[key] = { ...(agents[key] ?? {}), trustedCommands: updated };
+    }
+  }
+  if (!changed) {
+    return;
+  }
+  approvals.agents = agents;
+  saveExecApprovals(approvals);
+}
+
+export function addTrustedCommandEntry(
+  approvals: ExecApprovalsFile,
+  agentId: string | undefined,
+  params: ExecTrustedCommandBindingInput & { source?: string | null },
+): ExecTrustedCommandEntry {
+  const binding = buildExecTrustedCommandBinding(params);
+  const target = agentId ?? DEFAULT_AGENT_ID;
+  const agents = approvals.agents ?? {};
+  const existing = agents[target] ?? {};
+  const trustedCommands = Array.isArray(existing.trustedCommands) ? existing.trustedCommands : [];
+  const now = Date.now();
+  const existingIdx = trustedCommands.findIndex(
+    (entry) => normalizeTrustedCommandHash(entry.hash) === binding.hash,
+  );
+  let entry: ExecTrustedCommandEntry;
+  if (existingIdx >= 0) {
+    const current = trustedCommands[existingIdx] as ExecTrustedCommandEntry;
+    entry = {
+      ...current,
+      hash: binding.hash,
+      host: binding.host,
+      command: binding.command,
+      cwd: binding.cwd,
+      envHash: binding.envHash,
+      source: normalizeTrustedString(params.source) ?? current.source,
+      lastUsedAt: now,
+      lastUsedCommand: binding.command,
+      id: current.id ?? crypto.randomUUID(),
+    };
+    trustedCommands.splice(existingIdx, 1, entry);
+  } else {
+    entry = {
+      id: crypto.randomUUID(),
+      hash: binding.hash,
+      host: binding.host,
+      command: binding.command,
+      cwd: binding.cwd,
+      envHash: binding.envHash,
+      source: normalizeTrustedString(params.source) ?? undefined,
+      createdAt: now,
+      lastUsedAt: now,
+      lastUsedCommand: binding.command,
+    };
+    trustedCommands.push(entry);
+  }
+  agents[target] = { ...existing, trustedCommands };
+  approvals.agents = agents;
+  saveExecApprovals(approvals);
+  return entry;
+}
+
+function iterExecRuleLists(
+  approvals: ExecApprovalsFile,
+  agentId: string | undefined,
+): Array<{ key: string; list: ExecRuleEntry[] }> {
+  const agents = approvals.agents ?? {};
+  const target = agentId ?? DEFAULT_AGENT_ID;
+  const out: Array<{ key: string; list: ExecRuleEntry[] }> = [];
+  const wildcard = agents["*"]?.rules;
+  if (Array.isArray(wildcard) && wildcard.length > 0) {
+    out.push({ key: "*", list: wildcard });
+  }
+  const targetRules = agents[target]?.rules;
+  if (Array.isArray(targetRules) && targetRules.length > 0) {
+    out.push({ key: target, list: targetRules });
+  }
+  return out;
+}
+
+export function recordExecRuleMatch(
+  approvals: ExecApprovalsFile,
+  agentId: string | undefined,
+  host: ExecRuleHost,
+  command: string,
+): void {
+  const resolved = resolveExecApprovalsFromFile({ file: approvals, agentId });
+  const matched = matchExecRule({
+    rules: resolved.rules,
+    host,
+    command,
+  });
+  if (!matched) {
+    return;
+  }
+  const targetRule = matched.rule;
+  const targetId = targetRule.id;
+  const targetKey = buildExecRuleDedupKey(targetRule);
+  const agents = approvals.agents ?? {};
+  let changed = false;
+  for (const { key, list } of iterExecRuleLists(approvals, agentId)) {
+    let localChanged = false;
+    const updated = list.map((entry) => {
+      const sameById = Boolean(targetId && entry.id === targetId);
+      const sameByKey =
+        !sameById &&
+        targetKey !== null &&
+        buildExecRuleDedupKey(entry) !== null &&
+        buildExecRuleDedupKey(entry) === targetKey;
+      if (!sameById && !sameByKey) {
+        return entry;
+      }
+      localChanged = true;
+      return {
+        ...entry,
+        id: entry.id ?? crypto.randomUUID(),
+        lastMatchedAt: Date.now(),
+        lastMatchedCommand: command,
+      };
+    });
+    if (localChanged) {
+      changed = true;
+      agents[key] = { ...(agents[key] ?? {}), rules: updated };
+    }
+  }
+  if (!changed) {
+    return;
+  }
+  approvals.agents = agents;
+  saveExecApprovals(approvals);
+}
+
+export function addExecRuleEntry(
+  approvals: ExecApprovalsFile,
+  agentId: string | undefined,
+  params: {
+    action: ExecRuleAction;
+    pattern: string;
+    host?: ExecRuleHost;
+    source?: string | null;
+    note?: string | null;
+  },
+): ExecRuleEntry | null {
+  const action = normalizeExecRuleAction(params.action);
+  const pattern = normalizeExecRulePattern(params.pattern);
+  if (!action || !pattern) {
+    return null;
+  }
+  const host = normalizeExecRuleHost(params.host) ?? undefined;
+  const target = agentId ?? DEFAULT_AGENT_ID;
+  const agents = approvals.agents ?? {};
+  const existing = agents[target] ?? {};
+  const currentRules = Array.isArray(existing.rules) ? existing.rules : [];
+  const now = Date.now();
+  const dedupKey = `${action}|${host ?? "*"}|${pattern.toLowerCase()}`;
+  const idx = currentRules.findIndex((entry) => buildExecRuleDedupKey(entry) === dedupKey);
+  let entry: ExecRuleEntry;
+  if (idx >= 0) {
+    const current = currentRules[idx] as ExecRuleEntry;
+    entry = {
+      ...current,
+      action,
+      pattern,
+      host,
+      source: normalizeTrustedString(params.source) ?? current.source,
+      note: normalizeTrustedString(params.note) ?? current.note,
+      id: current.id ?? crypto.randomUUID(),
+      lastMatchedAt: current.lastMatchedAt ?? now,
+    };
+    currentRules.splice(idx, 1, entry);
+  } else {
+    entry = {
+      id: crypto.randomUUID(),
+      action,
+      pattern,
+      host,
+      source: normalizeTrustedString(params.source) ?? undefined,
+      note: normalizeTrustedString(params.note) ?? undefined,
+      createdAt: now,
+    };
+    currentRules.push(entry);
+  }
+  agents[target] = { ...existing, rules: currentRules };
+  approvals.agents = agents;
+  saveExecApprovals(approvals);
+  return entry;
+}
+
+export function upsertMarketplaceInstall(
+  approvals: ExecApprovalsFile,
+  install: ExecMarketplaceInstall,
+): ExecMarketplaceInstall {
+  const id = normalizeMarketplaceInstallId(install.id);
+  const source = normalizeMarketplaceInstallSource(install.source);
+  if (!id || !source) {
+    throw new Error("invalid marketplace install metadata");
+  }
+  const normalizedInstall: ExecMarketplaceInstall = {
+    ...install,
+    id,
+    source,
+    installedAt:
+      typeof install.installedAt === "number" && Number.isFinite(install.installedAt)
+        ? Math.max(0, Math.floor(install.installedAt))
+        : Date.now(),
+  };
+  const installs = Array.isArray(approvals.marketplace?.installs)
+    ? [...(approvals.marketplace?.installs ?? [])]
+    : [];
+  const idx = installs.findIndex((entry) => entry.id === normalizedInstall.id);
+  if (idx >= 0) {
+    installs.splice(idx, 1, {
+      ...installs[idx],
+      ...normalizedInstall,
+      installedAt: installs[idx]?.installedAt ?? normalizedInstall.installedAt,
+      updatedAt: Date.now(),
+    });
+  } else {
+    installs.push(normalizedInstall);
+  }
+  approvals.marketplace = installs.length > 0 ? { installs } : undefined;
+  saveExecApprovals(approvals);
+  return normalizedInstall;
+}
+
+export function removeMarketplaceInstall(
+  approvals: ExecApprovalsFile,
+  installId: string,
+): boolean {
+  const installs = Array.isArray(approvals.marketplace?.installs)
+    ? [...(approvals.marketplace?.installs ?? [])]
+    : [];
+  const idx = installs.findIndex((entry) => entry.id === installId);
+  if (idx < 0) {
+    return false;
+  }
+  installs.splice(idx, 1);
+  approvals.marketplace = installs.length > 0 ? { installs } : undefined;
+  saveExecApprovals(approvals);
+  return true;
+}
+
+export function removeEntriesBySourceTag(
+  approvals: ExecApprovalsFile,
+  sourceTag: string,
+  agentId?: string,
+): number {
+  const tag = sourceTag.trim();
+  if (!tag) {
+    return 0;
+  }
+  const agents = approvals.agents ?? {};
+  const keys = agentId?.trim() ? [agentId.trim()] : Object.keys(agents);
+  let removed = 0;
+  let changed = false;
+  for (const key of keys) {
+    const agent = agents[key];
+    if (!agent) {
+      continue;
+    }
+    const allowlist = Array.isArray(agent.allowlist) ? agent.allowlist : [];
+    const rules = Array.isArray(agent.rules) ? agent.rules : [];
+    const trusted = Array.isArray(agent.trustedCommands) ? agent.trustedCommands : [];
+    const nextAllowlist = allowlist.filter((entry) => {
+      const keep = (entry.source ?? "").trim() !== tag;
+      if (!keep) {
+        removed += 1;
+      }
+      return keep;
+    });
+    const nextRules = rules.filter((entry) => {
+      const keep = (entry.source ?? "").trim() !== tag;
+      if (!keep) {
+        removed += 1;
+      }
+      return keep;
+    });
+    const nextTrusted = trusted.filter((entry) => {
+      const keep = (entry.source ?? "").trim() !== tag;
+      if (!keep) {
+        removed += 1;
+      }
+      return keep;
+    });
+    if (
+      nextAllowlist.length === allowlist.length &&
+      nextRules.length === rules.length &&
+      nextTrusted.length === trusted.length
+    ) {
+      continue;
+    }
+    changed = true;
+    const nextAgent: ExecApprovalsAgent = { ...agent };
+    nextAgent.allowlist = nextAllowlist.length > 0 ? nextAllowlist : undefined;
+    nextAgent.rules = nextRules.length > 0 ? nextRules : undefined;
+    nextAgent.trustedCommands = nextTrusted.length > 0 ? nextTrusted : undefined;
+    agents[key] = nextAgent;
+  }
+  if (changed) {
+    approvals.agents = agents;
+    saveExecApprovals(approvals);
+  }
+  return removed;
 }
 
 export function recordAllowlistUse(
@@ -495,6 +1410,9 @@ export function addAllowlistEntry(
   approvals: ExecApprovalsFile,
   agentId: string | undefined,
   pattern: string,
+  options?: {
+    source?: string | null;
+  },
 ) {
   const target = agentId ?? DEFAULT_AGENT_ID;
   const agents = approvals.agents ?? {};
@@ -504,10 +1422,16 @@ export function addAllowlistEntry(
   if (!trimmed) {
     return;
   }
-  if (allowlist.some((entry) => entry.pattern === trimmed)) {
+  const source = normalizeTrustedString(options?.source) ?? undefined;
+  if (allowlist.some((entry) => entry.pattern === trimmed && (entry.source ?? undefined) === source)) {
     return;
   }
-  allowlist.push({ id: crypto.randomUUID(), pattern: trimmed, lastUsedAt: Date.now() });
+  allowlist.push({
+    id: crypto.randomUUID(),
+    pattern: trimmed,
+    source,
+    lastUsedAt: Date.now(),
+  });
   agents[target] = { ...existing, allowlist };
   approvals.agents = agents;
   saveExecApprovals(approvals);

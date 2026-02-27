@@ -1,4 +1,9 @@
-import { requiresExecApproval, type ExecAsk, type ExecSecurity } from "../infra/exec-approvals.js";
+import {
+  requiresExecApproval,
+  type ExecAsk,
+  type ExecSecurity,
+  type ExecTrustMode,
+} from "../infra/exec-approvals.js";
 
 export type ExecApprovalDecision = "allow-once" | "allow-always" | null;
 
@@ -7,6 +12,9 @@ export type SystemRunPolicyDecision = {
   allowlistSatisfied: boolean;
   shellWrapperBlocked: boolean;
   windowsShellWrapperBlocked: boolean;
+  trustMode: ExecTrustMode;
+  trustSatisfied: boolean;
+  requiresTrustApproval: boolean;
   requiresAsk: boolean;
   approvalDecision: ExecApprovalDecision;
   approvedByAsk: boolean;
@@ -52,6 +60,8 @@ export function formatSystemRunAllowlistMissMessage(params?: {
 export function evaluateSystemRunPolicy(params: {
   security: ExecSecurity;
   ask: ExecAsk;
+  trustMode: ExecTrustMode;
+  trustSatisfied: boolean;
   analysisOk: boolean;
   allowlistSatisfied: boolean;
   approvalDecision: ExecApprovalDecision;
@@ -65,6 +75,8 @@ export function evaluateSystemRunPolicy(params: {
     shellWrapperBlocked && params.isWindows && params.cmdInvocation;
   const analysisOk = shellWrapperBlocked ? false : params.analysisOk;
   const allowlistSatisfied = shellWrapperBlocked ? false : params.allowlistSatisfied;
+  const trustSatisfied = params.trustMode === "exact" ? params.trustSatisfied : true;
+  const requiresTrustApproval = params.trustMode === "exact" && !trustSatisfied;
   const approvedByAsk = params.approvalDecision !== null || params.approved === true;
 
   if (params.security === "deny") {
@@ -76,18 +88,23 @@ export function evaluateSystemRunPolicy(params: {
       allowlistSatisfied,
       shellWrapperBlocked,
       windowsShellWrapperBlocked,
+      trustMode: params.trustMode,
+      trustSatisfied,
+      requiresTrustApproval,
       requiresAsk: false,
       approvalDecision: params.approvalDecision,
       approvedByAsk,
     };
   }
 
-  const requiresAsk = requiresExecApproval({
-    ask: params.ask,
-    security: params.security,
-    analysisOk,
-    allowlistSatisfied,
-  });
+  const requiresAsk =
+    requiresTrustApproval ||
+    requiresExecApproval({
+      ask: params.ask,
+      security: params.security,
+      analysisOk,
+      allowlistSatisfied,
+    });
   if (requiresAsk && !approvedByAsk) {
     return {
       allowed: false,
@@ -97,6 +114,9 @@ export function evaluateSystemRunPolicy(params: {
       allowlistSatisfied,
       shellWrapperBlocked,
       windowsShellWrapperBlocked,
+      trustMode: params.trustMode,
+      trustSatisfied,
+      requiresTrustApproval,
       requiresAsk,
       approvalDecision: params.approvalDecision,
       approvedByAsk,
@@ -115,6 +135,9 @@ export function evaluateSystemRunPolicy(params: {
       allowlistSatisfied,
       shellWrapperBlocked,
       windowsShellWrapperBlocked,
+      trustMode: params.trustMode,
+      trustSatisfied,
+      requiresTrustApproval,
       requiresAsk,
       approvalDecision: params.approvalDecision,
       approvedByAsk,
@@ -127,6 +150,9 @@ export function evaluateSystemRunPolicy(params: {
     allowlistSatisfied,
     shellWrapperBlocked,
     windowsShellWrapperBlocked,
+    trustMode: params.trustMode,
+    trustSatisfied,
+    requiresTrustApproval,
     requiresAsk,
     approvalDecision: params.approvalDecision,
     approvedByAsk,

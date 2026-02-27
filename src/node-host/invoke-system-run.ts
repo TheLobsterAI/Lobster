@@ -4,7 +4,12 @@ import { loadConfig } from "../config/config.js";
 import type { GatewayClient } from "../gateway/client.js";
 import {
   addAllowlistEntry,
+  addTrustedCommandEntry,
+  matchExecRule,
+  matchTrustedCommandEntry,
+  recordExecRuleMatch,
   recordAllowlistUse,
+  recordTrustedCommandUse,
   resolveAllowAlwaysPatterns,
   resolveExecApprovals,
   type ExecAllowlistEntry,
@@ -41,6 +46,7 @@ type SystemRunDeniedReason =
   | "security=deny"
   | "approval-required"
   | "allowlist-miss"
+  | "rule-deny"
   | "execution-plan-miss"
   | "companion-unavailable"
   | "permission:screenRecording";
@@ -75,6 +81,7 @@ type SystemRunPolicyPhase = SystemRunParsePhase & {
   security: ExecSecurity;
   policy: ReturnType<typeof evaluateSystemRunPolicy>;
   allowlistMatches: ExecAllowlistEntry[];
+  matchedRule: ReturnType<typeof matchExecRule>;
   analysisOk: boolean;
   allowlistSatisfied: boolean;
   segments: ExecCommandSegment[];
@@ -97,6 +104,7 @@ function normalizeDeniedReason(reason: string | null | undefined): SystemRunDeni
     case "security=deny":
     case "approval-required":
     case "allowlist-miss":
+    case "rule-deny":
     case "execution-plan-miss":
     case "companion-unavailable":
     case "permission:screenRecording":
@@ -244,6 +252,18 @@ async function evaluateSystemRunPolicyPhase(
   const security = approvals.agent.security;
   const ask = approvals.agent.ask;
   const autoAllowSkills = approvals.agent.autoAllowSkills;
+  const trustMode = approvals.agent.trustMode;
+  const trustSatisfied =
+    trustMode === "exact"
+      ? matchTrustedCommandEntry(approvals.file, parsed.agentId, {
+          host: "node",
+          command: parsed.cmdText,
+          cwd: parsed.cwd ?? null,
+          env: parsed.envOverrides,
+          agentId: parsed.agentId ?? null,
+          sessionKey: parsed.sessionKey,
+        }) !== null
+      : true;
   const { safeBins, safeBinProfiles, trustedSafeBinDirs } = resolveExecSafeBinRuntimePolicy({
     global: cfg.tools?.exec,
     local: agentExec,
@@ -264,12 +284,30 @@ async function evaluateSystemRunPolicyPhase(
     autoAllowSkills,
   });
   const isWindows = process.platform === "win32";
+  const matchedRule = matchExecRule({
+    rules: approvals.rules,
+    host: "node",
+    command: parsed.cmdText,
+  });
+  if (matchedRule?.action === "deny") {
+    await sendSystemRunDenied(opts, parsed.execution, {
+      reason: "rule-deny",
+      message: `SYSTEM_RUN_DENIED: lobster-rule deny (${matchedRule.rule.pattern})`,
+    });
+    return null;
+  }
+  if (security === "allowlist" && analysisOk && matchedRule?.action === "allow") {
+    allowlistSatisfied = true;
+  }
+  const effectiveAsk: ExecAsk = matchedRule?.action === "ask" ? "always" : ask;
   const cmdInvocation = parsed.shellCommand
     ? opts.isCmdExeInvocation(segments[0]?.argv ?? [])
     : opts.isCmdExeInvocation(parsed.argv);
   const policy = evaluateSystemRunPolicy({
     security,
-    ask,
+    ask: effectiveAsk,
+    trustMode,
+    trustSatisfied,
     analysisOk,
     allowlistSatisfied,
     approvalDecision: parsed.approvalDecision,
@@ -332,6 +370,7 @@ async function evaluateSystemRunPolicyPhase(
     security,
     policy,
     allowlistMatches,
+    matchedRule,
     analysisOk,
     allowlistSatisfied,
     segments,
@@ -378,6 +417,9 @@ async function executeSystemRunPhase(
       });
       return;
     } else {
+      if (phase.matchedRule) {
+        recordExecRuleMatch(phase.approvals.file, phase.agentId, "node", phase.cmdText);
+      }
       const result: ExecHostRunResult = response.payload;
       await opts.sendExecFinishedEvent({
         sessionKey: phase.sessionKey,
@@ -393,8 +435,18 @@ async function executeSystemRunPhase(
     }
   }
 
-  if (phase.policy.approvalDecision === "allow-always" && phase.security === "allowlist") {
-    if (phase.policy.analysisOk) {
+  if (phase.policy.approvalDecision === "allow-always") {
+    if (phase.policy.trustMode === "exact") {
+      addTrustedCommandEntry(phase.approvals.file, phase.agentId, {
+        host: "node",
+        command: phase.cmdText,
+        cwd: phase.cwd ?? null,
+        env: phase.envOverrides,
+        agentId: phase.agentId ?? null,
+        sessionKey: phase.sessionKey,
+        source: "manual-approval",
+      });
+    } else if (phase.security === "allowlist" && phase.policy.analysisOk) {
       const patterns = resolveAllowAlwaysPatterns({
         segments: phase.segments,
         cwd: phase.cwd,
@@ -407,6 +459,16 @@ async function executeSystemRunPhase(
         }
       }
     }
+  }
+  if (phase.policy.trustMode === "exact" && phase.policy.trustSatisfied) {
+    recordTrustedCommandUse(phase.approvals.file, phase.agentId, {
+      host: "node",
+      command: phase.cmdText,
+      cwd: phase.cwd ?? null,
+      env: phase.envOverrides,
+      agentId: phase.agentId ?? null,
+      sessionKey: phase.sessionKey,
+    });
   }
 
   if (phase.allowlistMatches.length > 0) {
@@ -424,6 +486,10 @@ async function executeSystemRunPhase(
         phase.segments[0]?.resolution?.resolvedPath,
       );
     }
+  }
+
+  if (phase.matchedRule) {
+    recordExecRuleMatch(phase.approvals.file, phase.agentId, "node", phase.cmdText);
   }
 
   if (phase.needsScreenRecording) {

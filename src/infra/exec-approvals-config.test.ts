@@ -281,3 +281,81 @@ describe("normalizeExecApprovals handles string allowlist entries (#9790)", () =
     }
   });
 });
+
+describe("exec approvals strict trust mode", () => {
+  it("normalizes and resolves trustMode + trustedCommands", () => {
+    const file: ExecApprovalsFile = {
+      version: 1,
+      defaults: {
+        trustMode: "exact",
+      },
+      agents: {
+        main: {
+          trustedCommands: [
+            { hash: "A".repeat(64) },
+            { hash: "a".repeat(64) },
+            { hash: "not-a-hash" },
+          ] as unknown as ExecApprovalsAgent["trustedCommands"],
+        },
+      },
+    };
+    const normalized = normalizeExecApprovals(file);
+    const trusted = normalized.agents?.main?.trustedCommands ?? [];
+    expect(trusted).toHaveLength(1);
+    expect(trusted[0]?.hash).toBe("a".repeat(64));
+    expect(typeof trusted[0]?.id).toBe("string");
+
+    const resolved = resolveExecApprovalsFromFile({ file: normalized });
+    expect(resolved.defaults.trustMode).toBe("exact");
+    expect(resolved.agent.trustMode).toBe("exact");
+    expect(resolved.trustedCommands).toHaveLength(1);
+  });
+});
+
+describe("exec approvals lobster rules + marketplace", () => {
+  it("normalizes and resolves wildcard + agent rules", () => {
+    const file: ExecApprovalsFile = {
+      version: 1,
+      agents: {
+        "*": {
+          rules: [
+            { action: "deny", pattern: "rm *", host: "*" },
+            { action: "deny", pattern: "rm *", host: "*" },
+            { action: "ask", pattern: "curl *", host: "gateway" },
+          ],
+        },
+        main: {
+          rules: [{ action: "allow", pattern: "curl https://trusted.example/*", host: "gateway" }],
+        },
+      },
+    };
+    const normalized = normalizeExecApprovals(file);
+    expect(normalized.agents?.["*"]?.rules).toHaveLength(2);
+    const resolved = resolveExecApprovalsFromFile({ file: normalized, agentId: "main" });
+    expect(resolved.rules).toHaveLength(3);
+  });
+
+  it("keeps normalized marketplace installs metadata", () => {
+    const file: ExecApprovalsFile = {
+      version: 1,
+      marketplace: {
+        installs: [
+          {
+            id: "core-safe",
+            source: "https://example.com/core-safe.json",
+            installedAt: Date.now(),
+          },
+          {
+            id: "",
+            source: "",
+            installedAt: Date.now(),
+          } as unknown as { id: string; source: string; installedAt: number },
+        ],
+      },
+      agents: {},
+    };
+    const normalized = normalizeExecApprovals(file);
+    expect(normalized.marketplace?.installs).toHaveLength(1);
+    expect(normalized.marketplace?.installs?.[0]?.id).toBe("core-safe");
+  });
+});

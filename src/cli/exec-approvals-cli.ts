@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import crypto from "node:crypto";
 import type { Command } from "commander";
 import JSON5 from "json5";
 import {
@@ -7,6 +8,11 @@ import {
   type ExecApprovalsAgent,
   type ExecApprovalsFile,
 } from "../infra/exec-approvals.js";
+import {
+  applyMarketplacePackToApprovals,
+  normalizeMarketplacePack,
+  removeMarketplacePackFromApprovals,
+} from "../infra/exec-approvals-marketplace.js";
 import { formatTimeAgo } from "../infra/format-time/format-relative.ts";
 import { defaultRuntime } from "../runtime.js";
 import { formatDocsLink } from "../terminal/links.js";
@@ -38,6 +44,39 @@ async function readStdin(): Promise<string> {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
   }
   return Buffer.concat(chunks).toString("utf8");
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+function isHttpSource(value: string): boolean {
+  return /^https?:\/\//i.test(value.trim());
+}
+
+async function loadMarketplacePackSource(source: string): Promise<{
+  source: string;
+  rawText: string;
+  hash: string;
+}> {
+  const trimmed = source.trim();
+  if (!trimmed) {
+    exitWithError("Marketplace source is required.");
+  }
+  if (isHttpSource(trimmed)) {
+    const res = await fetch(trimmed, {
+      headers: {
+        accept: "application/json, text/plain;q=0.9, */*;q=0.8",
+      },
+    });
+    if (!res.ok) {
+      exitWithError(`Failed to download marketplace pack (${res.status} ${res.statusText}).`);
+    }
+    const rawText = await res.text();
+    return { source: trimmed, rawText, hash: sha256Hex(rawText) };
+  }
+  const rawText = await fs.readFile(trimmed, "utf8");
+  return { source: trimmed, rawText, hash: sha256Hex(rawText) };
 }
 
 async function resolveTargetNodeId(opts: ExecApprovalsCliOpts): Promise<string | null> {
@@ -162,10 +201,21 @@ function renderApprovalsSnapshot(snapshot: ExecApprovalsSnapshot, targetLabel: s
     typeof defaults.autoAllowSkills === "boolean"
       ? `autoAllowSkills=${defaults.autoAllowSkills ? "on" : "off"}`
       : null,
+    defaults.trustMode ? `trustMode=${defaults.trustMode}` : null,
   ].filter(Boolean) as string[];
   const agents = file.agents ?? {};
+  const marketplaceInstalls = file.marketplace?.installs;
+  const installs = Array.isArray(marketplaceInstalls) ? marketplaceInstalls : [];
   const allowlistRows: Array<{ Target: string; Agent: string; Pattern: string; LastUsed: string }> =
     [];
+  const ruleRows: Array<{
+    Target: string;
+    Agent: string;
+    Action: string;
+    Host: string;
+    Pattern: string;
+    Source: string;
+  }> = [];
   const now = Date.now();
   for (const [agentId, agent] of Object.entries(agents)) {
     const allowlist = Array.isArray(agent.allowlist) ? agent.allowlist : [];
@@ -182,6 +232,22 @@ function renderApprovalsSnapshot(snapshot: ExecApprovalsSnapshot, targetLabel: s
         LastUsed: lastUsedAt ? formatTimeAgo(Math.max(0, now - lastUsedAt)) : muted("unknown"),
       });
     }
+    const rules = Array.isArray(agent.rules) ? agent.rules : [];
+    for (const rule of rules) {
+      const pattern = rule?.pattern?.trim() ?? "";
+      const action = rule?.action?.trim() ?? "";
+      if (!pattern || !action) {
+        continue;
+      }
+      ruleRows.push({
+        Target: targetLabel,
+        Agent: agentId,
+        Action: action,
+        Host: rule.host?.trim() || "*",
+        Pattern: pattern,
+        Source: rule.source?.trim() || "-",
+      });
+    }
   }
 
   const summaryRows = [
@@ -194,6 +260,8 @@ function renderApprovalsSnapshot(snapshot: ExecApprovalsSnapshot, targetLabel: s
     { Field: "Defaults", Value: defaultsParts.length > 0 ? defaultsParts.join(", ") : "none" },
     { Field: "Agents", Value: String(Object.keys(agents).length) },
     { Field: "Allowlist", Value: String(allowlistRows.length) },
+    { Field: "Rules", Value: String(ruleRows.length) },
+    { Field: "Marketplace Packs", Value: String(installs.length) },
   ];
 
   defaultRuntime.log(heading("Approvals"));
@@ -211,23 +279,43 @@ function renderApprovalsSnapshot(snapshot: ExecApprovalsSnapshot, targetLabel: s
   if (allowlistRows.length === 0) {
     defaultRuntime.log("");
     defaultRuntime.log(muted("No allowlist entries."));
-    return;
+  } else {
+    defaultRuntime.log("");
+    defaultRuntime.log(heading("Allowlist"));
+    defaultRuntime.log(
+      renderTable({
+        width: tableWidth,
+        columns: [
+          { key: "Target", header: "Target", minWidth: 10 },
+          { key: "Agent", header: "Agent", minWidth: 8 },
+          { key: "Pattern", header: "Pattern", minWidth: 20, flex: true },
+          { key: "LastUsed", header: "Last Used", minWidth: 10 },
+        ],
+        rows: allowlistRows,
+      }).trimEnd(),
+    );
   }
-
-  defaultRuntime.log("");
-  defaultRuntime.log(heading("Allowlist"));
-  defaultRuntime.log(
-    renderTable({
-      width: tableWidth,
-      columns: [
-        { key: "Target", header: "Target", minWidth: 10 },
-        { key: "Agent", header: "Agent", minWidth: 8 },
-        { key: "Pattern", header: "Pattern", minWidth: 20, flex: true },
-        { key: "LastUsed", header: "Last Used", minWidth: 10 },
-      ],
-      rows: allowlistRows,
-    }).trimEnd(),
-  );
+  if (ruleRows.length === 0) {
+    defaultRuntime.log("");
+    defaultRuntime.log(muted("No rules entries."));
+  } else {
+    defaultRuntime.log("");
+    defaultRuntime.log(heading("Rules"));
+    defaultRuntime.log(
+      renderTable({
+        width: tableWidth,
+        columns: [
+          { key: "Target", header: "Target", minWidth: 10 },
+          { key: "Agent", header: "Agent", minWidth: 8 },
+          { key: "Action", header: "Action", minWidth: 6 },
+          { key: "Host", header: "Host", minWidth: 7 },
+          { key: "Pattern", header: "Pattern", minWidth: 20, flex: true },
+          { key: "Source", header: "Source", minWidth: 10 },
+        ],
+        rows: ruleRows,
+      }).trimEnd(),
+    );
+  }
 }
 
 async function saveSnapshot(
@@ -261,12 +349,17 @@ function ensureAgent(file: ExecApprovalsFile, agentKey: string): ExecApprovalsAg
 
 function isEmptyAgent(agent: ExecApprovalsAgent): boolean {
   const allowlist = Array.isArray(agent.allowlist) ? agent.allowlist : [];
+  const rules = Array.isArray(agent.rules) ? agent.rules : [];
+  const trustedCommands = Array.isArray(agent.trustedCommands) ? agent.trustedCommands : [];
   return (
     !agent.security &&
     !agent.ask &&
     !agent.askFallback &&
     agent.autoAllowSkills === undefined &&
-    allowlist.length === 0
+    !agent.trustMode &&
+    allowlist.length === 0 &&
+    rules.length === 0 &&
+    trustedCommands.length === 0
   );
 }
 
@@ -479,4 +572,166 @@ export function registerExecApprovalsCli(program: Command) {
       return true;
     },
   });
+
+  const marketplace = approvals
+    .command("marketplace")
+    .description("Install/list/remove Lobster marketplace rule packs")
+    .addHelpText(
+      "after",
+      () =>
+        `\n${theme.heading("Examples:")}\n${formatExample(
+          'openclaw approvals marketplace install ./packs/core-safe.json --agent "*"',
+          "Install a local pack for all agents.",
+        )}\n${formatExample(
+          "openclaw approvals marketplace install https://example.com/lobsters/safe.json --agent main",
+          "Install a remote pack for the main agent.",
+        )}\n${formatExample(
+          "openclaw approvals marketplace remove core-safe --agent main",
+          "Remove a pack from an agent.",
+        )}\n`,
+    );
+
+  const listMarketplaceCmd = marketplace
+    .command("list")
+    .description("List installed marketplace packs")
+    .option("--node <node>", "Target node id/name/IP")
+    .option("--gateway", "Force gateway approvals", false)
+    .action(async (opts: ExecApprovalsCliOpts) => {
+      try {
+        const { snapshot, nodeId, source } = await loadSnapshotTarget(opts);
+        const installsRaw = snapshot.file?.marketplace?.installs;
+        const installs = Array.isArray(installsRaw) ? installsRaw : [];
+        if (opts.json) {
+          defaultRuntime.log(JSON.stringify(installs));
+          return;
+        }
+        const targetLabel = source === "local" ? "local" : nodeId ? `node:${nodeId}` : "gateway";
+        const rows = installs.map((entry) => ({
+          Target: targetLabel,
+          Id: entry.id,
+          Agent: entry.agent ?? "*",
+          Source: entry.source,
+          Updated: entry.updatedAt
+            ? formatTimeAgo(Math.max(0, Date.now() - entry.updatedAt))
+            : formatTimeAgo(Math.max(0, Date.now() - entry.installedAt)),
+        }));
+        if (rows.length === 0) {
+          defaultRuntime.log(theme.muted("No marketplace packs installed."));
+          return;
+        }
+        defaultRuntime.log(
+          renderTable({
+            width: Math.max(60, (process.stdout.columns ?? 120) - 1),
+            columns: [
+              { key: "Target", header: "Target", minWidth: 10 },
+              { key: "Id", header: "ID", minWidth: 12 },
+              { key: "Agent", header: "Agent", minWidth: 8 },
+              { key: "Source", header: "Source", minWidth: 30, flex: true },
+              { key: "Updated", header: "Updated", minWidth: 8 },
+            ],
+            rows,
+          }).trimEnd(),
+        );
+      } catch (err) {
+        defaultRuntime.error(formatCliError(err));
+        defaultRuntime.exit(1);
+      }
+    });
+  nodesCallOpts(listMarketplaceCmd);
+
+  const installMarketplaceCmd = marketplace
+    .command("install <source>")
+    .description("Install/update a marketplace pack from file path or HTTP(S) URL")
+    .option("--node <node>", "Target node id/name/IP")
+    .option("--gateway", "Force gateway approvals", false)
+    .option("--agent <id>", 'Agent id (defaults to "*")')
+    .action(async (sourceArg: string, opts: ExecApprovalsCliOpts) => {
+      try {
+        const target = await loadWritableSnapshotTarget(opts);
+        const sourceData = await loadMarketplacePackSource(sourceArg);
+        let parsed: unknown;
+        try {
+          parsed = JSON5.parse(sourceData.rawText);
+        } catch (err) {
+          exitWithError(`Failed to parse marketplace pack JSON: ${String(err)}`);
+        }
+        const pack = normalizeMarketplacePack({
+          source: sourceData.source,
+          raw: parsed,
+          rawTextForFallbackId: sourceData.rawText,
+        });
+        const file = target.snapshot.file ?? { version: 1 };
+        file.version = 1;
+        const agentKey = resolveAgentKey(opts.agent);
+        const applied = applyMarketplacePackToApprovals({
+          file,
+          agentId: agentKey,
+          source: sourceData.source,
+          sourceHash: sourceData.hash,
+          pack,
+        });
+        await saveSnapshotTargeted({
+          opts,
+          source: target.source,
+          nodeId: target.nodeId,
+          file,
+          baseHash: target.baseHash,
+          targetLabel: target.targetLabel,
+        });
+        if (!opts.json) {
+          defaultRuntime.log(
+            theme.muted(
+              `Installed pack ${pack.id} for agent ${agentKey}: +${applied.addedAllowlist} allowlist, +${applied.addedRules} rules, +${applied.addedTrustedCommands} trusted`,
+            ),
+          );
+        }
+      } catch (err) {
+        defaultRuntime.error(formatCliError(err));
+        defaultRuntime.exit(1);
+      }
+    });
+  nodesCallOpts(installMarketplaceCmd);
+
+  const removeMarketplaceCmd = marketplace
+    .command("remove <packId>")
+    .description("Remove a marketplace pack and all entries it installed")
+    .option("--node <node>", "Target node id/name/IP")
+    .option("--gateway", "Force gateway approvals", false)
+    .option("--agent <id>", "Restrict removal to one agent id")
+    .action(async (packId: string, opts: ExecApprovalsCliOpts) => {
+      try {
+        const normalizedPackId = requireTrimmedNonEmpty(packId, "Pack id required.");
+        const target = await loadWritableSnapshotTarget(opts);
+        const file = target.snapshot.file ?? { version: 1 };
+        file.version = 1;
+        const removed = removeMarketplacePackFromApprovals({
+          file,
+          packId: normalizedPackId,
+          agentId: opts.agent?.trim() || undefined,
+        });
+        if (!removed.removedInstall && removed.removedEntries === 0) {
+          defaultRuntime.log("Pack not found.");
+          return;
+        }
+        await saveSnapshotTargeted({
+          opts,
+          source: target.source,
+          nodeId: target.nodeId,
+          file,
+          baseHash: target.baseHash,
+          targetLabel: target.targetLabel,
+        });
+        if (!opts.json) {
+          defaultRuntime.log(
+            theme.muted(
+              `Removed pack ${normalizedPackId}: ${removed.removedEntries} entry/entries pruned.`,
+            ),
+          );
+        }
+      } catch (err) {
+        defaultRuntime.error(formatCliError(err));
+        defaultRuntime.exit(1);
+      }
+    });
+  nodesCallOpts(removeMarketplaceCmd);
 }

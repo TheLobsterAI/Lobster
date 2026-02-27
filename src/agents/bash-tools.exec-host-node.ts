@@ -1,9 +1,13 @@
 import crypto from "node:crypto";
 import type { AgentToolResult } from "@mariozechner/pi-agent-core";
 import {
+  matchExecRule,
+  matchTrustedCommandEntry,
+  recordExecRuleMatch,
   type ExecApprovalsFile,
   type ExecAsk,
   type ExecSecurity,
+  type ExecTrustMode,
   evaluateShellAllowlist,
   maxAsk,
   minSecurity,
@@ -108,24 +112,40 @@ export async function executeNodeHostCommand(
   });
   let analysisOk = baseAllowlistEval.analysisOk;
   let allowlistSatisfied = false;
-  if (hostAsk === "on-miss" && hostSecurity === "allowlist" && analysisOk) {
-    try {
-      const approvalsSnapshot = await callGatewayTool<{ file: string }>(
-        "exec.approvals.node.get",
-        { timeoutMs: 10_000 },
-        { nodeId },
-      );
-      const approvalsFile =
-        approvalsSnapshot && typeof approvalsSnapshot === "object"
-          ? approvalsSnapshot.file
-          : undefined;
-      if (approvalsFile && typeof approvalsFile === "object") {
-        const resolved = resolveExecApprovalsFromFile({
-          file: approvalsFile as ExecApprovalsFile,
-          agentId: params.agentId,
-          overrides: { security: "allowlist" },
-        });
-        // Allowlist-only precheck; safe bins are node-local and may diverge.
+  let trustMode: ExecTrustMode = approvals.agent.trustMode;
+  let trustSatisfied = false;
+  let matchedRule = matchExecRule({
+    rules: approvals.rules,
+    host: "node",
+    command: params.command,
+  });
+  try {
+    const approvalsSnapshot = await callGatewayTool<{ file: string }>(
+      "exec.approvals.node.get",
+      { timeoutMs: 10_000 },
+      { nodeId },
+    );
+    const approvalsFile =
+      approvalsSnapshot && typeof approvalsSnapshot === "object"
+        ? approvalsSnapshot.file
+        : undefined;
+    if (approvalsFile && typeof approvalsFile === "object") {
+      const resolved = resolveExecApprovalsFromFile({
+        file: approvalsFile as ExecApprovalsFile,
+        agentId: params.agentId,
+        overrides: { security: hostSecurity, ask: hostAsk },
+      });
+      trustMode = resolved.agent.trustMode;
+      const resolvedRule = matchExecRule({
+        rules: resolved.rules,
+        host: "node",
+        command: params.command,
+      });
+      if (resolvedRule) {
+        matchedRule = resolvedRule;
+      }
+      // Allowlist-only precheck; safe bins are node-local and may diverge.
+      if (hostSecurity === "allowlist" && analysisOk) {
         const allowlistEval = evaluateShellAllowlist({
           command: params.command,
           allowlist: resolved.allowlist,
@@ -135,12 +155,43 @@ export async function executeNodeHostCommand(
           platform: nodeInfo?.platform,
           trustedSafeBinDirs: params.trustedSafeBinDirs,
         });
-        allowlistSatisfied = allowlistEval.allowlistSatisfied;
+        allowlistSatisfied =
+          allowlistEval.allowlistSatisfied || matchedRule?.action === "allow";
         analysisOk = allowlistEval.analysisOk;
       }
-    } catch {
-      // Fall back to requiring approval if node approvals cannot be fetched.
+      if (trustMode === "exact") {
+        trustSatisfied =
+          matchTrustedCommandEntry(resolved.file, params.agentId, {
+            host: "node",
+            command: params.command,
+            cwd: params.workdir,
+            env: params.requestedEnv,
+            agentId: params.agentId ?? null,
+            sessionKey: params.sessionKey ?? null,
+          }) !== null;
+      }
     }
+  } catch {
+    // Fall back to requiring approval if node approvals cannot be fetched.
+    if (trustMode === "exact") {
+      params.warnings.push(
+        "Warning: strict trust mode is active; unable to verify trusted node rules.",
+      );
+    }
+  }
+  if (hostSecurity === "allowlist" && analysisOk && matchedRule?.action === "allow") {
+    allowlistSatisfied = true;
+  }
+  if (trustMode === "exact" && !trustSatisfied) {
+    trustSatisfied =
+      matchTrustedCommandEntry(approvals.file, params.agentId, {
+        host: "node",
+        command: params.command,
+        cwd: params.workdir,
+        env: params.requestedEnv,
+        agentId: params.agentId ?? null,
+        sessionKey: params.sessionKey ?? null,
+      }) !== null;
   }
   const obfuscation = detectCommandObfuscation(params.command);
   if (obfuscation.detected) {
@@ -149,13 +200,19 @@ export async function executeNodeHostCommand(
     );
     params.warnings.push(`⚠️ Obfuscated command detected: ${obfuscation.reasons.join("; ")}`);
   }
+  if (matchedRule?.action === "deny") {
+    throw new Error(`exec denied: lobster-rule deny (${matchedRule.rule.pattern})`);
+  }
   const requiresAsk =
     requiresExecApproval({
       ask: hostAsk,
       security: hostSecurity,
       analysisOk,
       allowlistSatisfied,
-    }) || obfuscation.detected;
+    }) ||
+    matchedRule?.action === "ask" ||
+    obfuscation.detected ||
+    (trustMode === "exact" && !trustSatisfied);
   const invokeTimeoutMs = Math.max(
     10_000,
     (typeof params.timeoutSec === "number" ? params.timeoutSec : params.defaultTimeoutSec) * 1000 +
@@ -241,7 +298,11 @@ export async function executeNodeHostCommand(
       if (decision === "deny") {
         deniedReason = "user-denied";
       } else if (!decision) {
-        if (obfuscation.detected) {
+        if (matchedRule?.action === "ask") {
+          deniedReason = "approval-timeout (rule-ask-required)";
+        } else if (trustMode === "exact") {
+          deniedReason = "approval-timeout (exact-trust-required)";
+        } else if (obfuscation.detected) {
           deniedReason = "approval-timeout (obfuscation-detected)";
         } else if (askFallback === "full") {
           approvedByAsk = true;
@@ -281,6 +342,9 @@ export async function executeNodeHostCommand(
       }
 
       try {
+        if (matchedRule) {
+          recordExecRuleMatch(approvals.file, params.agentId, "node", params.command);
+        }
         await callGatewayTool(
           "node.invoke",
           { timeoutMs: invokeTimeoutMs },
@@ -324,6 +388,9 @@ export async function executeNodeHostCommand(
   }
 
   const startedAt = Date.now();
+  if (matchedRule) {
+    recordExecRuleMatch(approvals.file, params.agentId, "node", params.command);
+  }
   const raw = await callGatewayTool(
     "node.invoke",
     { timeoutMs: invokeTimeoutMs },

@@ -3,19 +3,26 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { makePathEnv, makeTempDir } from "./exec-approvals-test-helpers.js";
 import {
+  addExecRuleEntry,
+  addTrustedCommandEntry,
   analyzeArgvCommand,
   analyzeShellCommand,
   buildEnforcedShellCommand,
+  buildExecTrustedCommandBinding,
   buildSafeBinsShellCommand,
   evaluateExecAllowlist,
   evaluateShellAllowlist,
   matchAllowlist,
+  matchExecRule,
+  matchTrustedCommandEntry,
   maxAsk,
   mergeExecApprovalsSocketDefaults,
   minSecurity,
   normalizeExecApprovals,
   parseExecArgvToken,
   normalizeSafeBins,
+  recordExecRuleMatch,
+  recordTrustedCommandUse,
   requiresExecApproval,
   resolveCommandResolution,
   resolveCommandResolutionFromArgv,
@@ -877,5 +884,179 @@ describe("exec approvals policy helpers", () => {
         allowlistSatisfied: false,
       }),
     ).toBe(false);
+  });
+});
+
+describe("exec trusted command approvals", () => {
+  it("matches only exact command bindings in strict trust mode", () => {
+    const dir = makeTempDir();
+    const prevOpenClawHome = process.env.OPENCLAW_HOME;
+    try {
+      process.env.OPENCLAW_HOME = dir;
+      const approvals = normalizeExecApprovals({
+        version: 1,
+        agents: {
+          main: {
+            trustMode: "exact",
+            trustedCommands: [],
+          },
+        },
+      });
+      addTrustedCommandEntry(approvals, "main", {
+        host: "gateway",
+        command: "ls -la",
+        cwd: "/tmp",
+        env: { FOO: "bar" },
+        agentId: "main",
+        sessionKey: "agent:main:main",
+        source: "hub:test-pack",
+      });
+      const matched = matchTrustedCommandEntry(approvals, "main", {
+        host: "gateway",
+        command: "ls -la",
+        cwd: "/tmp",
+        env: { FOO: "bar" },
+        agentId: "main",
+        sessionKey: "agent:main:main",
+      });
+      expect(matched).toBeTruthy();
+      expect(matched?.source).toBe("hub:test-pack");
+      const mismatched = matchTrustedCommandEntry(approvals, "main", {
+        host: "gateway",
+        command: "ls -l",
+        cwd: "/tmp",
+        env: { FOO: "bar" },
+        agentId: "main",
+        sessionKey: "agent:main:main",
+      });
+      expect(mismatched).toBeNull();
+    } finally {
+      if (prevOpenClawHome === undefined) {
+        delete process.env.OPENCLAW_HOME;
+      } else {
+        process.env.OPENCLAW_HOME = prevOpenClawHome;
+      }
+    }
+  });
+
+  it("records trusted command usage metadata", () => {
+    const dir = makeTempDir();
+    const prevOpenClawHome = process.env.OPENCLAW_HOME;
+    try {
+      process.env.OPENCLAW_HOME = dir;
+      const approvals = normalizeExecApprovals({
+        version: 1,
+        agents: {
+          main: {
+            trustMode: "exact",
+            trustedCommands: [],
+          },
+        },
+      });
+      const binding = buildExecTrustedCommandBinding({
+        host: "node",
+        command: "uname -a",
+        cwd: "/tmp",
+        env: { LANG: "en_US.UTF-8" },
+        agentId: "main",
+        sessionKey: "node",
+      });
+      addTrustedCommandEntry(approvals, "main", {
+        host: "node",
+        command: "uname -a",
+        cwd: "/tmp",
+        env: { LANG: "en_US.UTF-8" },
+        agentId: "main",
+        sessionKey: "node",
+      });
+      recordTrustedCommandUse(approvals, "main", {
+        host: "node",
+        command: "uname -a",
+        cwd: "/tmp",
+        env: { LANG: "en_US.UTF-8" },
+        agentId: "main",
+        sessionKey: "node",
+      });
+      const entry = approvals.agents?.main?.trustedCommands?.find(
+        (item) => item.hash === binding.hash,
+      );
+      expect(entry).toBeTruthy();
+      expect(typeof entry?.lastUsedAt).toBe("number");
+      expect(entry?.lastUsedCommand).toBe("uname -a");
+    } finally {
+      if (prevOpenClawHome === undefined) {
+        delete process.env.OPENCLAW_HOME;
+      } else {
+        process.env.OPENCLAW_HOME = prevOpenClawHome;
+      }
+    }
+  });
+});
+
+describe("exec lobster rules", () => {
+  it("matches highest-priority rule (last wins)", () => {
+    const approvals = normalizeExecApprovals({
+      version: 1,
+      agents: {
+        "*": {
+          rules: [
+            { action: "ask", pattern: "curl *", host: "gateway" },
+            { action: "deny", pattern: "curl http://*", host: "gateway" },
+          ],
+        },
+        main: {
+          rules: [{ action: "allow", pattern: "curl https://trusted.example/*", host: "gateway" }],
+        },
+      },
+    });
+    const matchedTrusted = matchExecRule({
+      rules: approvals.agents?.main?.rules ?? [],
+      host: "gateway",
+      command: "curl https://trusted.example/pkg.json",
+    });
+    expect(matchedTrusted?.action).toBe("allow");
+
+    const resolvedRules = [
+      ...(approvals.agents?.["*"]?.rules ?? []),
+      ...(approvals.agents?.main?.rules ?? []),
+    ];
+    const matchedDenied = matchExecRule({
+      rules: resolvedRules,
+      host: "gateway",
+      command: "curl http://bad.example/x",
+    });
+    expect(matchedDenied?.action).toBe("deny");
+  });
+
+  it("records rule match metadata", () => {
+    const dir = makeTempDir();
+    const prevOpenClawHome = process.env.OPENCLAW_HOME;
+    try {
+      process.env.OPENCLAW_HOME = dir;
+      const approvals = normalizeExecApprovals({
+        version: 1,
+        agents: {
+          main: {
+            rules: [{ action: "ask", pattern: "curl *", host: "gateway" }],
+          },
+        },
+      });
+      addExecRuleEntry(approvals, "main", {
+        action: "ask",
+        pattern: "curl *",
+        host: "gateway",
+        source: "marketplace:core-safe",
+      });
+      recordExecRuleMatch(approvals, "main", "gateway", "curl https://example.com");
+      const entry = approvals.agents?.main?.rules?.find((rule) => rule.pattern === "curl *");
+      expect(entry?.lastMatchedCommand).toBe("curl https://example.com");
+      expect(typeof entry?.lastMatchedAt).toBe("number");
+    } finally {
+      if (prevOpenClawHome === undefined) {
+        delete process.env.OPENCLAW_HOME;
+      } else {
+        process.env.OPENCLAW_HOME = prevOpenClawHome;
+      }
+    }
   });
 });

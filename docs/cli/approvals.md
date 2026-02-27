@@ -42,6 +42,15 @@ openclaw approvals allowlist add --agent "*" "/usr/bin/uname"
 openclaw approvals allowlist remove "~/Projects/**/bin/rg"
 ```
 
+## Marketplace helpers (Lobster packs)
+
+```bash
+openclaw approvals marketplace list
+openclaw approvals marketplace install ./packs/core-safe.json --agent "*"
+openclaw approvals marketplace install https://example.com/lobsters/safe.json --agent main
+openclaw approvals marketplace remove core-safe --agent main
+```
+
 ## Notes
 
 - `--node` uses the same resolver as `openclaw nodes` (id, name, ip, or id prefix).

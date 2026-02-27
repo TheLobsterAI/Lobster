@@ -12,6 +12,8 @@ const buildPolicyParams = (overrides: Partial<EvaluatePolicyParams>): EvaluatePo
   return {
     security: "allowlist",
     ask: "off",
+    trustMode: "off",
+    trustSatisfied: true,
     analysisOk: true,
     allowlistSatisfied: true,
     approvalDecision: null,
@@ -139,5 +141,15 @@ describe("evaluateSystemRunPolicy", () => {
     expect(allowed.requiresAsk).toBe(false);
     expect(allowed.analysisOk).toBe(true);
     expect(allowed.allowlistSatisfied).toBe(true);
+  });
+
+  it("requires approval when strict trust mode has no exact match", () => {
+    const denied = expectDeniedDecision(
+      evaluateSystemRunPolicy(
+        buildPolicyParams({ trustMode: "exact", trustSatisfied: false, ask: "off" }),
+      ),
+    );
+    expect(denied.eventReason).toBe("approval-required");
+    expect(denied.requiresTrustApproval).toBe(true);
   });
 });

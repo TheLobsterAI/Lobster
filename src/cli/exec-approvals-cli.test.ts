@@ -1,5 +1,9 @@
 import { Command } from "commander";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ExecApprovalsFile } from "../infra/exec-approvals.js";
 import { createCliRuntimeCapture } from "./test-runtime-capture.js";
 
 const callGatewayFromCli = vi.fn(async (method: string, _opts: unknown, params?: unknown) => {
@@ -16,7 +20,13 @@ const callGatewayFromCli = vi.fn(async (method: string, _opts: unknown, params?:
 
 const { runtimeErrors, defaultRuntime, resetRuntimeCapture } = createCliRuntimeCapture();
 
-const localSnapshot = {
+const localSnapshot: {
+  path: string;
+  exists: boolean;
+  raw: string;
+  hash: string;
+  file: ExecApprovalsFile;
+} = {
   path: "/tmp/local-exec-approvals.json",
   exists: true,
   raw: "{}",
@@ -141,5 +151,43 @@ describe("exec approvals CLI", () => {
       }),
     );
     expect(runtimeErrors).toHaveLength(0);
+  });
+
+  it("installs and removes marketplace packs locally", async () => {
+    const saveExecApprovals = vi.mocked(execApprovals.saveExecApprovals);
+    saveExecApprovals.mockClear();
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-marketplace-test-"));
+    const packPath = path.join(tmpDir, "core-safe.json");
+    await fs.writeFile(
+      packPath,
+      JSON.stringify({
+        version: 1,
+        id: "core-safe",
+        allowlist: ["/usr/bin/uname"],
+        rules: [{ action: "deny", pattern: "rm *", host: "*" }],
+      }),
+      "utf8",
+    );
+
+    await runApprovalsCommand(["approvals", "marketplace", "install", packPath, "--agent", "main"]);
+    expect(saveExecApprovals).toHaveBeenCalled();
+    const installArg = saveExecApprovals.mock.calls.at(-1)?.[0];
+    expect(installArg).toBeTruthy();
+    if (!installArg) {
+      return;
+    }
+    expect(installArg?.marketplace?.installs?.[0]?.id).toBe("core-safe");
+    expect(installArg?.agents?.main?.rules?.[0]?.pattern).toBe("rm *");
+    localSnapshot.file = installArg;
+
+    await runApprovalsCommand(["approvals", "marketplace", "remove", "core-safe", "--agent", "main"]);
+    const removeArg = saveExecApprovals.mock.calls.at(-1)?.[0];
+    expect(removeArg).toBeTruthy();
+    if (!removeArg) {
+      return;
+    }
+    expect(removeArg?.marketplace?.installs).toBeUndefined();
+    expect(removeArg?.agents?.main?.rules).toBeUndefined();
   });
 });

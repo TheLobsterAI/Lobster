@@ -55,7 +55,8 @@ Example schema:
     "security": "deny",
     "ask": "on-miss",
     "askFallback": "deny",
-    "autoAllowSkills": false
+    "autoAllowSkills": false,
+    "trustMode": "off"
   },
   "agents": {
     "main": {
@@ -63,6 +64,7 @@ Example schema:
       "ask": "on-miss",
       "askFallback": "deny",
       "autoAllowSkills": true,
+      "trustMode": "exact",
       "allowlist": [
         {
           "id": "B0C8C0B3-2C2D-4F8A-9A3C-5A4B3C2D1E0F",
@@ -70,6 +72,19 @@ Example schema:
           "lastUsedAt": 1737150000000,
           "lastUsedCommand": "rg -n TODO",
           "lastResolvedPath": "/Users/user/Projects/.../bin/rg"
+        }
+      ],
+      "trustedCommands": [
+        {
+          "id": "25768F09-5E5E-4B56-9DB6-67E1AC6B6FD4",
+          "hash": "c6a0f39e6a0f1e82218ce8e80dfce11b7de5e4d2d22f2ec643e27a3eb8df4ae9",
+          "host": "gateway",
+          "command": "rg -n TODO",
+          "cwd": "/Users/user/Projects",
+          "envHash": "53c5bb4a0f24586c75be44ca5f80c4f10a8a5ce71f8f8d79f6ca525f02f5432f",
+          "source": "hub:core-safe-pack",
+          "createdAt": 1737150000000,
+          "lastUsedAt": 1737150000000
         }
       ]
     }
@@ -98,6 +113,56 @@ If a prompt is required but no UI is reachable, fallback decides:
 - **deny**: block.
 - **allowlist**: allow only if allowlist matches.
 - **full**: allow.
+
+### Trust mode (`trustMode`)
+
+- **off**: legacy behavior (allowlist + ask policy).
+- **exact**: "allow always" stores an exact command fingerprint (command + cwd + env overrides + agent/session context). If anything changes, OpenClaw asks approval again.
+
+This is the strict mode for "approve once/always, re-ask on change" workflows.
+
+### Lobster rules (`agents.<id>.rules`)
+
+Rules are an extra policy layer for command text:
+
+- `action: "deny"`: hard block the command.
+- `action: "ask"`: force approval even if allowlist/trust would otherwise pass.
+- `action: "allow"`: permit the command in allowlist mode when command parsing succeeds.
+
+Rule fields:
+
+- `pattern`: glob-like pattern against full command text (for example `curl *`, `rm *`).
+- `host`: `gateway`, `node`, or `*` (default).
+- `source`: optional provenance tag (for example `marketplace:core-safe`).
+
+Rules are merged from wildcard agent (`*`) + concrete agent. Last matching rule wins.
+
+### Marketplace packs (`marketplace.installs`)
+
+You can install reusable "Lobster packs" that publish allow/deny behavior.
+Packs are stored in approvals metadata and expanded into allowlist/rules/trusted commands.
+
+CLI:
+
+- `openclaw approvals marketplace install <file-or-https-url> --agent <id>`
+- `openclaw approvals marketplace list`
+- `openclaw approvals marketplace remove <pack-id> [--agent <id>]`
+
+Minimal pack shape:
+
+```json
+{
+  "version": 1,
+  "id": "core-safe",
+  "name": "Core Safe",
+  "allowlist": ["/usr/bin/uname"],
+  "rules": [
+    { "action": "deny", "pattern": "rm *", "host": "*" },
+    { "action": "ask", "pattern": "curl *", "host": "gateway" }
+  ],
+  "trustedCommands": [{ "host": "node", "command": "uname -a" }]
+}
+```
 
 ## Allowlist (per agent)
 
